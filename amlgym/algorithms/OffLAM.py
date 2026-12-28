@@ -100,10 +100,13 @@ class OffLAM(PassiveAlgorithmAdapter):
         states = [r for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
         actions = [{'name': a.split()[0], 'objs': a.split()[1:] if len(a.split()) > 1 else list()}
                    for a in re.findall(r"\(:action\s+\((.*?)\)\)", traj_str)]
+
+        # Separate explicit negative literals, otherwise their atoms would be considered positive
+        explicit_neg = r"\(\s*not\s*(\([^()]*\))\s*\)"
         states = [{
-            'pos': {e.strip() for e in re.findall(r"\([^()]*\)", s)
+            'pos': {e.strip() for e in re.findall(r"\([^()]*\)", re.sub(explicit_neg, '', s))
                     if not len(e.replace('(and', '').replace(')', '').strip()) == 0},
-            'neg': set()}
+            'neg': {f"(not {l})" for l in re.findall(explicit_neg, s)}}
             for s in states]
 
         # for every object, get all types compatible with the predicate signature of observable atoms
