@@ -3,15 +3,19 @@ import os
 import itertools
 import shutil
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from unified_planning.model import Fluent
+from unified_planning.model import Fluent, Problem
 import re
-from typing import List, Dict, Set, ClassVar, OrderedDict
+from typing import List, Dict, Optional, Set, Tuple, ClassVar, OrderedDict
 from amlgym.algorithms.PassiveAlgorithmAdapter import PassiveAlgorithmAdapter
 from unified_planning.io import PDDLReader
 
+from nolam.algorithm.Action import Action
 from nolam.algorithm.Learner import Learner
+from nolam.algorithm.Observation import Observation
+from nolam.algorithm.Trace import Trace
+from nolam.algorithm.noise import estimate_noise
 
 
 @dataclass
@@ -23,7 +27,10 @@ class NOLAM(PassiveAlgorithmAdapter):
     https://ojs.aaai.org/index.php/ICAPS/article/view/31493
 
     Args:
-        noise (float): The observation noise.
+        noise (float): The observation noise, i.e. the probability that an observed literal is flipped. If None
+            (default), it is estimated from the trajectories assuming it is lower than 0.5, and the estimate is
+            stored in `estimated_noise`.
+        seed (int): Random seed for breaking ties among equally likely preconditions and effects.
 
     Example:
         .. code-block:: python
@@ -32,6 +39,7 @@ class NOLAM(PassiveAlgorithmAdapter):
             nolam = get_algorithm('NOLAM')
             model = nolam.learn('path/to/domain.pddl', ['path/to/trace0', 'path/to/trace1'])
             print(model)
+            print(nolam.estimated_noise)
 
     """
     _reference: ClassVar[OrderedDict[str, str]] = {
@@ -42,11 +50,16 @@ class NOLAM(PassiveAlgorithmAdapter):
         'URL': "https://ojs.aaai.org/index.php/ICAPS/article/view/31493",
     }
 
-    noise: float = 0.
+    noise: Optional[float] = None
+    seed: int = 123
+    estimated_noise: Optional[float] = field(default=None, init=False)
 
     def learn(self,
               domain_path: str,
               trajectory_paths: List[str]) -> str:
+
+        self.estimated_noise = self._estimate_noise(domain_path, trajectory_paths) if self.noise is None else None
+        noise = self.estimated_noise if self.noise is None else self.noise
 
         # Fill input trajectories with some (i.e. `relevant`) missing literals
         if os.path.exists('tmp'):
@@ -64,12 +77,100 @@ class NOLAM(PassiveAlgorithmAdapter):
                 f.write(filled_traj)
 
         # Learn an action model
-        model = Learner().learn(domain_path, filled_traj_paths, e=self.noise)  # noise set to 0.0
+        model = Learner().learn(domain_path, filled_traj_paths, e=noise, seed=self.seed)
 
         # Remove temporary files
         shutil.rmtree('tmp')
 
         return str(model)
+
+    def _estimate_noise(self, domain_path: str, trajectory_paths: List[str]) -> float:
+        """
+        Estimate the observation noise from the literals that actions cannot change. This requires all negative
+        literals, rather than only the ones relevant for learning: the noise would be underestimated if the negative
+        observations of some literals were missing.
+
+        :parameter domain_path: path to the input domain file
+        :parameter trajectory_paths: list of trajectory file paths
+
+        :return: the estimated noise
+        """
+        domain = PDDLReader().parse_problem(domain_path)
+
+        # Build the traces in memory, since writing and parsing all negative literals is slow with many objects
+        traces = []
+        for traj_path in trajectory_paths:
+            states, actions, objects_types = self._parse_trace(domain, traj_path)
+            atoms = {l: self._to_nolam_atom(l)
+                     for atom in domain.fluents
+                     for l in self._ground_atoms(atom, objects_types)}
+            # Create negative literals once, so that states share the same strings
+            negated = {l: f"not_{a}" for l, a in atoms.items()}
+            observations = [Observation([a if l in s else negated[l] for l, a in atoms.items()]) for s in states]
+            traces.append(Trace(traj_path, observations, [Action(a['name'], a['objs']) for a in actions]))
+
+        return estimate_noise(traces, constants=[o.name for o in domain.all_objects])
+
+    @staticmethod
+    def _to_nolam_atom(literal: str) -> str:
+        """
+        Convert a positive literal from the PDDL syntax to the NOLAM one, e.g. from (on a b) to p_on(a,b).
+        """
+        predicate, *objects = literal[1:-1].split()
+        # The prefix prevents confusing predicates such as `not_allergic` with the negation of `allergic`
+        return f"p_{predicate}({','.join(objects)})"
+
+    @staticmethod
+    def _ground_atoms(atom: Fluent,
+                      objects: Dict[str, Set[str]]) -> Set[str]:
+        """
+        Ground a lifted atom with a set of objects by checking object types are in the atom signature
+
+        :param atom: a lifted atom
+        :param objects: dictionary where keys are object ids and values object types
+
+        :return: set of grounded atoms
+        """
+        atom_objs = [[o for o, o_types in objects.items() if param.type.name in o_types]
+                     for param in atom.signature]
+        if len(atom_objs) == 0:
+            return {f"({atom.name})"}
+        return {f"({atom.name} {' '.join(comb)})" for comb in itertools.product(*atom_objs)}
+
+    @staticmethod
+    def _parse_trace(domain: Problem, traj_path: str) -> Tuple[List[Set[str]], List[Dict], Dict[str, Set[str]]]:
+        """
+        Parse a trajectory file.
+
+        :param domain: the input domain
+        :param traj_path: path to the trajectory file
+
+        :return: the positive literals of every state, the name and objects of every action, and the types of every
+            object
+        """
+        with open(traj_path, 'r') as f:
+            traj_str = f.read()
+            traj_str = re.sub(r' +', ' ', traj_str)  # format extra spaces
+
+        states = [r for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
+        actions = [{'name': a.split()[0], 'objs': a.split()[1:] if len(a.split()) > 1 else list()}
+                   for a in re.findall(r"\(:action\s+\((.*?)\)\)", traj_str)]
+
+        # Remove explicit negative literals, otherwise their atoms would be considered positive
+        states = [re.sub(r"\(\s*not\s*\([^()]*\)\s*\)", '', s) for s in states]
+        states = [{e.strip() for e in re.findall(r"\([^()]*\)", s)
+                   if not len(e.replace('(and', '').replace(')', '').strip()) == 0}
+                  for s in states]
+
+        # for every object, get all types compatible with the predicate signature of observable atoms
+        objects_types = defaultdict(set)
+        for s in states:
+            for l in s:
+                pred, *objs = l[1:-1].split()
+                for k, o in enumerate(objs):
+                    objects_types[o].add(domain.fluent(pred).signature[k].type.name)
+
+        return states, actions, objects_types
 
     def _preprocess_trace(self, domain_path: str, traj_path: str) -> str:
         """
@@ -82,48 +183,9 @@ class NOLAM(PassiveAlgorithmAdapter):
         :return: a string representing the formatted trajectory
         """
 
-        # Inner helper function
-        def ground_atoms(atom: Fluent,
-                         objects: Dict[str, Set[str]]) -> Set[str]:
-            """
-            Ground a lifted atom with a set of objects by checking object types are in the atom signature
-
-            :param atom: a lifted atom
-            :param objects: dictionary where keys are object ids and values object types
-
-            :return: list of grounded atoms
-            """
-            atom_objs = [[o for o, o_types in objects.items() if param.type.name in o_types]
-                         for param in atom.signature]
-            if len(atom_objs) == 0:
-                return {f"({atom.name})"}
-            return {f"({atom.name} {' '.join(comb)})" for comb in itertools.product(*atom_objs)}
-
         domain = PDDLReader().parse_problem(domain_path)
-        with open(traj_path, 'r') as f:
-            traj_str = f.read()
-            traj_str = re.sub(r' +', ' ', traj_str)  # format extra spaces
-
-        states = [r for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
-        actions = [{'name': a.split()[0], 'objs': a.split()[1:] if len(a.split()) > 1 else list()}
-                   for a in re.findall(r"\(:action\s+\((.*?)\)\)", traj_str)]
-        states = [{
-            'pos': {e.strip() for e in re.findall(r"\([^()]*\)", s)
-                    if not len(e.replace('(and', '').replace(')', '').strip()) == 0},
-            'neg': set()}
-            for s in states]
-
-        # for every object, get all types compatible with the predicate signature of observable atoms
-        objects_types = defaultdict(set)
-
-        for i in range(len(states)):
-            s = states[i]
-            for l in s['pos']:
-                terms = l.strip()[1:-1].split()
-                pred = terms[0]
-                objs = list(terms[1:]) if len(terms) > 1 else list()
-                for k, o in enumerate(objs):
-                    objects_types[o].add(domain.fluent(pred).signature[k].type.name)
+        states, actions, objects_types = self._parse_trace(domain, traj_path)
+        states = [{'pos': s, 'neg': set()} for s in states]
 
         for i in range(len(states) - 1):
             s = states[i]
@@ -133,8 +195,7 @@ class NOLAM(PassiveAlgorithmAdapter):
 
             relevant_literals = set()
             for atom in domain.fluents:
-                # relevant_literals = relevant_literals.union(ground_atoms(atom, objects_types))
-                relevant_literals = relevant_literals.union(ground_atoms(atom, action_objs))
+                relevant_literals = relevant_literals.union(self._ground_atoms(atom, action_objs))
 
             # Add missing negative literals to prev state
             neg = relevant_literals - s['pos']
