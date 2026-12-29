@@ -148,4 +148,5 @@ class RandomAgent(ActiveAlgorithmAdapter):
             for args in param_combos:
                 ground_action_labels.append((op_name, args))
 
-        return ground_action_labels
+        # Sort actions for reproducibility, since tarski returns them as sets
+        return sorted(ground_action_labels)
