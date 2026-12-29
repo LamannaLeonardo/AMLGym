@@ -40,11 +40,37 @@ domain_path = get_domain_path('blocksworld')
 input_domain_path = empty_domain(domain_path)
 
 # Learn a domain model from the benchmark trajectories
-agent = get_algorithm('OffLAM')
+# (they are fully observed, i.e. the atoms not listed in a state are false)
+agent = get_algorithm('OffLAM', closed_world=True)
 model = agent.learn(input_domain_path, get_trajectories_path('blocksworld'))
 print(model)
 ```
 To learn from your custom data, pass your PDDL domain path and a list of trajectory file paths to `learn`.
+
+Learn from noisy or partial trajectories, which can be created from the benchmark ones:
+```python
+from amlgym.benchmarks import get_trajectories
+
+noisy_paths, partial_paths = [], []
+for i, trajectory in enumerate(get_trajectories('blocksworld')):
+    # Noisy states: flip every atom with probability 0.1
+    noisy_paths.append(f'{i}_noisy_traj')
+    trajectory.add_noise(noise=0.1, domain_path=domain_path).write(noisy_paths[-1])
+
+    # Partial states: observe every atom with probability 0.7
+    partial_paths.append(f'{i}_partial_traj')
+    trajectory.hide_literals(observability=0.7, domain_path=domain_path).write(partial_paths[-1])
+
+print(get_algorithm('NOLAM').learn(input_domain_path, noisy_paths))
+print(get_algorithm('OffLAM').learn(input_domain_path, partial_paths))
+```
+States of fully observed (possibly noisy) trajectories list only positive literals, and the atoms not listed are false.
+States of partial trajectories list both positive and negative literals, e.g. `(not (on a b))`, and the atoms not 
+listed are unknown. `OffLAM` assumes that trajectories are partial, and raises an error if they list no negative 
+literals: set `closed_world=True` if they are fully observed.
+
+Read your custom trajectories with `Trajectory.read(traj_path)` in `amlgym.modeling.trajectory`. Adding noise and hiding
+literals require the domain, since the atoms that are false are not listed in the trajectory.
 
 Learn a domain model by interacting with a simulator (active learning):
 ```python

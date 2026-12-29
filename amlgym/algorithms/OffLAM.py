@@ -2,20 +2,30 @@ import os
 import itertools
 import shutil
 from collections import defaultdict
+from dataclasses import dataclass
 from unified_planning.model import Fluent
 import re
-from typing import List, Dict, Set, ClassVar, OrderedDict
+from typing import List, Dict, Optional, Set, ClassVar, OrderedDict
 from amlgym.algorithms.PassiveAlgorithmAdapter import PassiveAlgorithmAdapter
 from unified_planning.io import PDDLReader
 from offlam.algorithm import learn
 
+from amlgym.modeling.trajectory import NEGATIVE_LITERAL
 
+
+@dataclass
 class OffLAM(PassiveAlgorithmAdapter):
     """
     Adapter class for running the OffLAM algorithm: "Lifted Action Models Learning
     from Partial Traces", L. Lamanna, L. Serafini, A. Saetti, A. Gerevini,
     and P. Traverso, Artificial Intelligence Journal, 2025.
     https://www.sciencedirect.com/science/article/abs/pii/S0004370224001929
+
+    Args:
+        closed_world (Optional[bool]): Whether the atoms not listed in a state are false (True) or unknown (False). If
+            None (default), they are unknown, and an error is raised if trajectories list no negative literals, since
+            they are likely to be fully observed. Set it to True for learning from fully observed trajectories that
+            list only positive literals, such as the benchmark ones.
 
     Example:
         .. code-block:: python
@@ -34,14 +44,13 @@ class OffLAM(PassiveAlgorithmAdapter):
         'URL': "https://www.sciencedirect.com/science/article/abs/pii/S0004370224001929"
     }
 
-    def __init__(self, **kwargs):
-        super(OffLAM, self).__init__(**kwargs)
+    closed_world: Optional[bool] = None
 
     def learn(self,
               domain_path: str,
               trajectory_paths: List[str]) -> str:
 
-        # Fill input trajectories with some (i.e. `relevant`) missing literals
+        # Format input trajectories, and fill them with some (i.e. `relevant`) missing literals if `closed_world` is True
         if os.path.exists('tmp'):
             if not os.path.isdir("tmp"):
                 os.remove("tmp")
@@ -49,11 +58,19 @@ class OffLAM(PassiveAlgorithmAdapter):
                 shutil.rmtree('tmp')
         os.makedirs('tmp', exist_ok=True)
         filled_traj_paths = []
+        has_negative_literals = False
         for i, traj_path in enumerate(trajectory_paths):
-            filled_traj = self._preprocess_trace(domain_path, traj_path)  # add relevant negative literals
+            filled_traj = self._preprocess_trace(domain_path, traj_path)
+            has_negative_literals |= NEGATIVE_LITERAL.search(filled_traj) is not None
             filled_traj_paths.append(f"tmp/{i}_traj_filled")
             with open(f"tmp/{i}_traj_filled", "w") as f:
                 f.write(filled_traj)
+
+        if self.closed_world is None and not has_negative_literals:
+            shutil.rmtree('tmp')
+            raise ValueError("The input trajectories list no negative literals, hence it is ambiguous whether the atoms "
+                             "not listed in a state are false or unknown. Set `closed_world=True` if they are false, "
+                             "i.e. trajectories are fully observed, or `closed_world=False` if they are unknown.")
 
         # Learn action model
         model = learn(domain_path, filled_traj_paths)
@@ -69,7 +86,7 @@ class OffLAM(PassiveAlgorithmAdapter):
     def _preprocess_trace(self, domain_path: str, traj_path: str) -> str:
         """
         Format the trajectory to make it compliant with the algorithm, by explicitly
-        stating negative literals.
+        stating negative literals if `closed_world` is True.
 
         :parameter domain_path: path to the input domain file
         :parameter traj_path: path to the trajectory file
@@ -97,16 +114,18 @@ class OffLAM(PassiveAlgorithmAdapter):
             traj_str = f.read()
             traj_str = re.sub(r' +', ' ', traj_str)  # format extra spaces
 
-        states = [r for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
+        if not self.closed_world:
+            return traj_str.replace('(:trajectory', '(:observation', 1)
+
+        states = [r.strip()[len('(:state'):] for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
         actions = [{'name': a.split()[0], 'objs': a.split()[1:] if len(a.split()) > 1 else list()}
                    for a in re.findall(r"\(:action\s+\((.*?)\)\)", traj_str)]
 
         # Separate explicit negative literals, otherwise their atoms would be considered positive
-        explicit_neg = r"\(\s*not\s*(\([^()]*\))\s*\)"
         states = [{
-            'pos': {e.strip() for e in re.findall(r"\([^()]*\)", re.sub(explicit_neg, '', s))
+            'pos': {e.strip() for e in re.findall(r"\([^()]*\)", NEGATIVE_LITERAL.sub('', s))
                     if not len(e.replace('(and', '').replace(')', '').strip()) == 0},
-            'neg': {f"(not {l})" for l in re.findall(explicit_neg, s)}}
+            'neg': {f"(not {l})" for l in NEGATIVE_LITERAL.findall(s)}}
             for s in states]
 
         # for every object, get all types compatible with the predicate signature of observable atoms

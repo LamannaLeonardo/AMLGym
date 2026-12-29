@@ -36,8 +36,7 @@ This documentation provides:
 
    tutorials_learning/index
    tutorials_evaluating/index
-   tutorials_aaai/tutorial
-   tutorials_aamas/tutorial
+   tutorials_previous/index
 
 .. toctree::
    :maxdepth: 10

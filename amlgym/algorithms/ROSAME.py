@@ -79,6 +79,8 @@ class ROSAME(PassiveAlgorithmAdapter):
 
         :return: a string representing the learned PDDL model
         """
+        self._require_full_observability(trajectory_paths)
+
         pddl = rosame.io.read_pddl_domain(domain_path)
         traces = []
         for traj_path in trajectory_paths:

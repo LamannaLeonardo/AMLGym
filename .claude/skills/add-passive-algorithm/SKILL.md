@@ -40,6 +40,7 @@ class $ARGUMENTS(PassiveAlgorithmAdapter):
         # domain_path: input PDDL domain with predicates/operator signatures (no preconditions/effects)
         # trajectory_paths: list of trajectory file paths
         # Return: learned PDDL domain string
+        self._require_full_observability(trajectory_paths)  # remove it if partial observability is supported
         ...
 ```
 
@@ -59,6 +60,11 @@ Study `amlgym/algorithms/SAM.py` for the canonical passive adapter pattern:
 
 Trajectory files use PDDL-like format with alternating `(:state ...)` and `(:action ...)` blocks.
 See `amlgym/benchmarks/trajectories/` for examples.
+
+- **Full observability** (possibly noisy): states list only positive literals, and missing atoms are false
+- **Partial observability**: states list both positive and negative literals, e.g. `(not (on a b))`, and missing atoms are unknown
+
+Create noisy and partial trajectories for testing with the `add_noise` and `hide_literals` methods of `Trajectory` (`amlgym/modeling/trajectory.py`).
 
 ## Testing
 
