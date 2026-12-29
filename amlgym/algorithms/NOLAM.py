@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from unified_planning.model import Fluent, Problem
 import re
-from typing import List, Dict, Optional, Set, Tuple, ClassVar, OrderedDict
+from typing import AbstractSet, List, Dict, Optional, Set, Tuple, ClassVar, OrderedDict
 from amlgym.algorithms.PassiveAlgorithmAdapter import PassiveAlgorithmAdapter
 from unified_planning.io import PDDLReader
 
@@ -16,6 +16,8 @@ from nolam.algorithm.Learner import Learner
 from nolam.algorithm.Observation import Observation
 from nolam.algorithm.Trace import Trace
 from nolam.algorithm.noise import estimate_noise
+
+from amlgym.modeling.trajectory import NEGATIVE_LITERAL
 
 
 @dataclass
@@ -100,16 +102,39 @@ class NOLAM(PassiveAlgorithmAdapter):
         # Build the traces in memory, since writing and parsing all negative literals is slow with many objects
         traces = []
         for traj_path in trajectory_paths:
-            states, actions, objects_types = self._parse_trace(domain, traj_path)
+            states, negatives, actions, objects_types = self._parse_trace(domain, traj_path)
             atoms = {l: self._to_nolam_atom(l)
                      for atom in domain.fluents
                      for l in self._ground_atoms(atom, objects_types)}
+            for s, neg in zip(states, negatives):
+                self._require_observed(atoms.keys(), s, neg, traj_path)
             # Create negative literals once, so that states share the same strings
             negated = {l: f"not_{a}" for l, a in atoms.items()}
             observations = [Observation([a if l in s else negated[l] for l, a in atoms.items()]) for s in states]
             traces.append(Trace(traj_path, observations, [Action(a['name'], a['objs']) for a in actions]))
 
         return estimate_noise(traces, constants=[o.name for o in domain.all_objects])
+
+    @staticmethod
+    def _require_observed(atoms: AbstractSet[str], positive: Set[str], negative: Set[str], traj_path: str) -> None:
+        """
+        Check that no atom is unknown in a state. If a state lists no negative literals, its missing atoms are false.
+
+        :param atoms: the atoms that must be observed
+        :param positive: the atoms listed as positive literals in the state
+        :param negative: the atoms listed as negative literals in the state
+        :param traj_path: path to the trajectory file
+
+        :raises ValueError: if an atom is unknown
+        """
+        if len(negative) == 0:
+            return
+        # Atoms repeating an object, e.g. (on a a), can be omitted since they are typically never true
+        unknown = sorted(l for l in atoms - positive - negative if len(set(l[1:-1].split()[1:])) == len(l.split()) - 1)
+        if len(unknown) > 0:
+            raise ValueError(f"NOLAM does not support partial observability, but {len(unknown)} atoms are unknown in a "
+                             f"state of {traj_path}, e.g. {unknown[0]}. For full observability, states must list "
+                             f"either only positive literals or all positive and negative literals.")
 
     @staticmethod
     def _to_nolam_atom(literal: str) -> str:
@@ -138,26 +163,28 @@ class NOLAM(PassiveAlgorithmAdapter):
         return {f"({atom.name} {' '.join(comb)})" for comb in itertools.product(*atom_objs)}
 
     @staticmethod
-    def _parse_trace(domain: Problem, traj_path: str) -> Tuple[List[Set[str]], List[Dict], Dict[str, Set[str]]]:
+    def _parse_trace(domain: Problem,
+                     traj_path: str) -> Tuple[List[Set[str]], List[Set[str]], List[Dict], Dict[str, Set[str]]]:
         """
         Parse a trajectory file.
 
         :param domain: the input domain
         :param traj_path: path to the trajectory file
 
-        :return: the positive literals of every state, the name and objects of every action, and the types of every
-            object
+        :return: the atoms listed as positive literals in every state, the ones listed as negative literals, the name
+            and objects of every action, and the types of every object
         """
         with open(traj_path, 'r') as f:
             traj_str = f.read()
             traj_str = re.sub(r' +', ' ', traj_str)  # format extra spaces
 
-        states = [r for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
+        states = [r.strip()[len('(:state'):] for r in traj_str.split('\n') if r.strip().startswith('(:state ')]
         actions = [{'name': a.split()[0], 'objs': a.split()[1:] if len(a.split()) > 1 else list()}
                    for a in re.findall(r"\(:action\s+\((.*?)\)\)", traj_str)]
 
-        # Remove explicit negative literals, otherwise their atoms would be considered positive
-        states = [re.sub(r"\(\s*not\s*\([^()]*\)\s*\)", '', s) for s in states]
+        # Separate explicit negative literals, otherwise their atoms would be considered positive
+        negatives = [set(NEGATIVE_LITERAL.findall(s)) for s in states]
+        states = [NEGATIVE_LITERAL.sub('', s) for s in states]
         states = [{e.strip() for e in re.findall(r"\([^()]*\)", s)
                    if not len(e.replace('(and', '').replace(')', '').strip()) == 0}
                   for s in states]
@@ -170,7 +197,7 @@ class NOLAM(PassiveAlgorithmAdapter):
                 for k, o in enumerate(objs):
                     objects_types[o].add(domain.fluent(pred).signature[k].type.name)
 
-        return states, actions, objects_types
+        return states, negatives, actions, objects_types
 
     def _preprocess_trace(self, domain_path: str, traj_path: str) -> str:
         """
@@ -184,7 +211,7 @@ class NOLAM(PassiveAlgorithmAdapter):
         """
 
         domain = PDDLReader().parse_problem(domain_path)
-        states, actions, objects_types = self._parse_trace(domain, traj_path)
+        states, negatives, actions, objects_types = self._parse_trace(domain, traj_path)
         states = [{'pos': s, 'neg': set()} for s in states]
 
         for i in range(len(states) - 1):
@@ -196,6 +223,8 @@ class NOLAM(PassiveAlgorithmAdapter):
             relevant_literals = set()
             for atom in domain.fluents:
                 relevant_literals = relevant_literals.union(self._ground_atoms(atom, action_objs))
+            for k in (i, i + 1):
+                self._require_observed(relevant_literals, states[k]['pos'], negatives[k], traj_path)
 
             # Add missing negative literals to prev state
             neg = relevant_literals - s['pos']

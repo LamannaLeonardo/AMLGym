@@ -50,6 +50,8 @@ class SAM(PassiveAlgorithmAdapter):
         :return: a string representing the learned PDDL model
         """
 
+        self._require_full_observability(trajectory_paths)
+
         # Format input trajectories
         os.makedirs('tmp', exist_ok=True)
         filled_traj_paths = []

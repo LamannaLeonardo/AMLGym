@@ -36,7 +36,7 @@ amlgym/
 ├── modeling/
 │   ├── env.py                   # Abstract Env base class
 │   ├── UPEnv.py                 # Concrete environment (wraps unified-planning simulator)
-│   └── trajectory.py            # Trajectory dataclass (states + actions)
+│   └── trajectory.py            # Trajectory dataclass: read(), write(), add_noise(), hide_literals()
 └── util/
     └── util.py                  # empty_domain(), fix_domain_format(), etc.
 ```
@@ -47,7 +47,7 @@ amlgym/
 - `amlgym/algorithms/SAM.py` — reference implementation of an passive algorithm
 - `amlgym/algorithms/RandomAgent.py` — reference implementation of an active algorithm
 - `amlgym/algorithms/__init__.py` — auto-discovery registry (no modification needed)
-- `amlgym/modeling/trajectory.py` — `Trajectory` dataclass (used by active `learn()`)
+- `amlgym/modeling/trajectory.py` — `Trajectory` dataclass (used by active `learn()`, and for creating noisy/partial trajectories)
 - `amlgym/modeling/UPEnv.py` — environment wrapper with `apply()` and `applicable_actions()`
 
 ## Configuration
@@ -79,6 +79,7 @@ from amlgym.benchmarks import (
     get_domain_names,       # list all 25 domain names
     get_domain_path,        # absolute path to a domain PDDL file
     get_trajectories_path,  # list of trajectory file paths
+    get_trajectories,       # list of Trajectory objects
     get_problems_path,      # list of problem file paths
     get_test_states,        # test states dict for predictive metrics
 )
@@ -96,11 +97,21 @@ from amlgym.algorithms import get_algorithm
 from amlgym.benchmarks import get_domain_path, get_trajectories_path
 from amlgym.util.util import empty_domain
 
-agent = get_algorithm('OffLAM')
+agent = get_algorithm('OffLAM', closed_world=True)  # benchmark trajectories are fully observed
 domain_path = get_domain_path('blocksworld')
 input_domain = empty_domain(domain_path)  # strips preconditions/effects
 traj_paths = get_trajectories_path('blocksworld')
 model = agent.learn(input_domain, traj_paths)
+```
+
+### Noisy and partial trajectories
+Benchmark trajectories are fully observed and noise-free; noisy and partial ones are created from them:
+```python
+from amlgym.benchmarks import get_trajectories
+
+trajectory = get_trajectories('blocksworld')[0]  # or Trajectory.read(traj_path) for custom trajectories
+trajectory.add_noise(noise=0.1, domain_path=domain_path, seed=123).write('noisy_traj')  # returns a copy
+trajectory.hide_literals(observability=0.7, domain_path=domain_path, seed=123).write('partial_traj')  # returns a copy
 ```
 
 ### Active learning
@@ -165,6 +176,9 @@ Key points:
 - `empty_domain()` creates the input domain with preconditions/effects stripped, keeping types, `:constants` and predicates — this is what algorithms receive as input. Constants matter: problem files may use them without declaring them (e.g. childsnack's `kitchen`), so learned domains must keep them
 - The `learn()` return type is `str` (PDDL domain) for passive algorithms and `Tuple[str, Trajectory]` for active algorithms
 - Trajectories use PDDL-like format: alternating `(:state ...)` and `(:action ...)` blocks
+- Full observability (possibly noisy): states list only positive literals, missing atoms are false. Partial observability: states also list negative literals, e.g. `(not (on a b))`, and missing atoms are unknown
+- `OffLAM` assumes partial observability by default, and raises an error if no negative literal is listed: `closed_world=True` is required for fully observed trajectories
+- Passive algorithms without support for partial observability must call `self._require_full_observability(trajectory_paths)` at the beginning of `learn()`
 - States in the simulator are `UPState` objects; use `str()` and regex to extract literals
 
 ### Gotchas

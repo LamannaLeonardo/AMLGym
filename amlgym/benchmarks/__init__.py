@@ -3,6 +3,8 @@ from importlib import resources
 from pprint import pprint
 from typing import List, Dict, Sequence
 
+from amlgym.modeling.trajectory import Trajectory
+
 
 def get_domain_names() -> List[str]:
     """
@@ -31,25 +33,11 @@ def get_domain(domain_name: str) -> str:
 
 
 def get_trajectories(domain_name: str,
-                     kind: str = 'learning') -> List[str]:
+                     kind: str = 'learning') -> List[Trajectory]:
     """
-    Return a list of trajectory strings for a PDDL domain in the benchmarks.trajectories package.
+    Return a list of trajectories for a PDDL domain in the benchmarks.trajectories package.
     """
-    base_pkg = "amlgym.benchmarks.trajectories"
-
-    possible_kinds = sorted([p.name for p in resources.files(base_pkg).iterdir()
-                             if p.is_dir() and not p.name.startswith("_")])
-
-    assert kind in possible_kinds, f'`kind` must be in {possible_kinds}'
-
-    pkg = f"{base_pkg}.{kind}.{domain_name.split('.')[0]}"
-    traj_files = [f for f in resources.files(pkg).iterdir()
-                 if f.is_file() and not f.name.startswith('.')]
-    trajectories = []
-    for traj_file in sorted(traj_files, key=lambda x: int(x.name.split('_')[0])):
-        with resources.open_text(pkg, traj_file.name) as f:
-            trajectories.append(f.read())
-    return trajectories
+    return [Trajectory.read(path) for path in get_trajectories_path(domain_name, kind)]
 
 
 def get_domain_path(domain_name: str) -> str:

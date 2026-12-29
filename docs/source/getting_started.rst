@@ -20,8 +20,8 @@ Example usage for passive learning a domain model:
    from amlgym.benchmarks import get_domain_path, get_trajectories_path
    from amlgym.util.util import empty_domain
 
-   # Get a learning algorithm
-   agent = get_algorithm('offlam')
+   # Get a learning algorithm (benchmark trajectories are fully observed, i.e. the atoms not listed in a state are false)
+   agent = get_algorithm('offlam', closed_world=True)
 
    # Get an input domain path with no preconditions and effects
    domain_path = get_domain_path('blocksworld')
